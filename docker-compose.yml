@@ -1,0 +1,36 @@
+# Two services on one private network. Compose gives each service a DNS name
+# equal to its service name, so Checkout reaches Payment at http://payment:8001.
+services:
+  payment:
+    build:
+      context: .
+      dockerfile: services/payment/Dockerfile
+    environment:
+      SERVICE_NAME: payment
+      ADMIN_TOKEN: ${ADMIN_TOKEN:-change-me}
+    ports:
+      - "8001:8001"   # exposed only so you can poke the fault knob locally
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8001/health')"]
+      interval: 5s
+      timeout: 2s
+      retries: 5
+
+  checkout:
+    build:
+      context: .
+      dockerfile: services/checkout/Dockerfile
+    environment:
+      SERVICE_NAME: checkout
+      PAYMENT_URL: http://payment:8001
+      PAYMENT_TIMEOUT_S: ${PAYMENT_TIMEOUT_S:-2.0}
+    ports:
+      - "8000:8000"
+    depends_on:
+      payment:
+        condition: service_healthy   # wait until Payment answers /health
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 5s
+      timeout: 2s
+      retries: 5
