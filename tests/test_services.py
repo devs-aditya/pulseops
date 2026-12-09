@@ -12,10 +12,10 @@ TOKEN = {"x-admin-token": payment_main.ADMIN_TOKEN}
 
 @pytest.fixture
 def payment():
-    payment_main.fault["extra_delay_ms"] = 0
+    payment_main.faults.turn_off()
     with TestClient(payment_main.app) as client:
         yield client
-    payment_main.fault["extra_delay_ms"] = 0
+    payment_main.faults.turn_off()
 
 
 @pytest.fixture
@@ -77,9 +77,13 @@ def test_rejects_invalid_amount(checkout):
 
 
 def test_fault_requires_admin_token(payment):
-    assert payment.put("/admin/fault", json={"extra_delay_ms": 100}).status_code == 403
-    r = payment.put("/admin/fault", json={"extra_delay_ms": 100}, headers=TOKEN)
-    assert r.json() == {"extra_delay_ms": 100}
+    body = {"mode": "latency", "delay_ms": 100, "duration_s": 60}
+    assert payment.put("/admin/fault", json=body).status_code == 401
+    assert payment.put("/admin/fault", json=body,
+                       headers={"x-admin-token": "wrong"}).status_code == 401
+    r = payment.put("/admin/fault", json=body, headers=TOKEN)
+    assert r.status_code == 200
+    assert r.json()["active"] is True and r.json()["delay_ms"] == 100
 
 
 def test_payment_timeout_becomes_504(checkout):

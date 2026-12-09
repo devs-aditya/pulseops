@@ -9,9 +9,10 @@ import os
 import random
 import uuid
 
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import FastAPI
 from pydantic import BaseModel, Field
 
+from common.faults import FaultController
 from common.telemetry import TraceMiddleware, configure_logging
 
 logger = configure_logging()
@@ -20,9 +21,11 @@ app.add_middleware(TraceMiddleware, logger=logger)
 
 ADMIN_TOKEN = os.getenv("ADMIN_TOKEN", "change-me")
 
-# Fault state lives in memory. Restarting the container resets it, which is
-# fine for Day 1. (Interview point: what would you do with several replicas?)
-fault = {"extra_delay_ms": 0}
+# Day 2: the fault knob now lives in common/faults.py so any service can reuse
+# it. State is still in memory: one container = one knob. (Interview point:
+# what would you do with several replicas?)
+faults = FaultController(logger)
+app.include_router(faults.router(ADMIN_TOKEN))
 
 
 class ChargeRequest(BaseModel):
@@ -37,23 +40,21 @@ class ChargeResponse(BaseModel):
     status: str
 
 
-class FaultConfig(BaseModel):
-    extra_delay_ms: int = Field(ge=0, le=30_000)
-
-
 @app.get("/health")
 async def health():
+    # Health is never faulted: a slow Payment is still "alive". If /health
+    # failed too, Docker would restart the container and wipe the fault.
     return {"status": "ok", "service": "payment"}
 
 
 @app.post("/charge", response_model=ChargeResponse)
 async def charge(req: ChargeRequest):
     # Normal processing time: 20-60 ms, like a fast payment provider.
-    base_ms = random.uniform(20, 60)
-    delay_ms = base_ms + fault["extra_delay_ms"]
-    await asyncio.sleep(delay_ms / 1000)  # async sleep: other requests keep running
+    await asyncio.sleep(random.uniform(20, 60) / 1000)  # async: other requests keep running
+    await faults.apply()  # does nothing unless a fault is switched on
 
     payment_id = f"pay_{uuid.uuid4().hex[:12]}"
+    fault = faults.active()
     logger.info(
         "payment authorized",
         extra={"fields": {
@@ -61,26 +62,7 @@ async def charge(req: ChargeRequest):
             "order_id": req.order_id,
             "payment_id": payment_id,
             "amount_cents": req.amount_cents,
-            "injected_delay_ms": fault["extra_delay_ms"],
+            "fault_mode": fault.mode if fault else None,
         }},
     )
     return ChargeResponse(payment_id=payment_id, order_id=req.order_id, status="authorized")
-
-
-def _check_admin(token: str | None):
-    if token != ADMIN_TOKEN:
-        raise HTTPException(status_code=403, detail="bad admin token")
-
-
-@app.get("/admin/fault")
-async def get_fault(x_admin_token: str | None = Header(default=None)):
-    _check_admin(x_admin_token)
-    return fault
-
-
-@app.put("/admin/fault")
-async def set_fault(cfg: FaultConfig, x_admin_token: str | None = Header(default=None)):
-    _check_admin(x_admin_token)
-    fault["extra_delay_ms"] = cfg.extra_delay_ms
-    logger.warning("fault updated", extra={"fields": {"event": "fault_updated", **fault}})
-    return fault
