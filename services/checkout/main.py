@@ -1,7 +1,8 @@
 """Checkout API.
 
-The user-facing service. To place an order it calls Payment over HTTP and
-passes the trace context along, so both services' logs share one trace_id.
+The user-facing service. To place an order it calls Payment over HTTP.
+Day 3: OpenTelemetry adds the `traceparent` header to that call for us, so
+Payment's spans and logs join the same trace without any code here.
 """
 import os
 import uuid
@@ -11,9 +12,10 @@ import httpx
 from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from common.telemetry import TraceMiddleware, configure_logging, current_traceparent
+from common.telemetry import configure_logging, setup_tracing
 
-logger = configure_logging()
+SERVICE_NAME = os.getenv("SERVICE_NAME", "checkout")
+logger = configure_logging(SERVICE_NAME)
 
 PAYMENT_URL = os.getenv("PAYMENT_URL", "http://localhost:8001")
 # If Payment takes longer than this, Checkout gives up. Without a timeout a
@@ -30,7 +32,7 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="PulseOps Checkout API", lifespan=lifespan)
-app.add_middleware(TraceMiddleware, logger=logger)
+setup_tracing(SERVICE_NAME, app)
 
 
 class CheckoutRequest(BaseModel):
@@ -53,11 +55,10 @@ async def health():
 @app.post("/checkout", response_model=CheckoutResponse)
 async def checkout(req: CheckoutRequest, request: Request):
     order_id = f"ord_{uuid.uuid4().hex[:12]}"
-    headers = {"traceparent": current_traceparent()}
     payload = {"order_id": order_id, "amount_cents": req.amount_cents, "currency": req.currency}
 
     try:
-        resp = await request.app.state.http.post("/charge", json=payload, headers=headers)
+        resp = await request.app.state.http.post("/charge", json=payload)
         resp.raise_for_status()
     except httpx.TimeoutException:
         logger.error(
