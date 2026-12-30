@@ -1,6 +1,26 @@
-# Two services on one private network. Compose gives each service a DNS name
-# equal to its service name, so Checkout reaches Payment at http://payment:8001.
+# Day 4: four containers on one private network. Compose gives each service a
+# DNS name equal to its service name, so Checkout reaches Payment at
+# http://payment:8001 and everyone reaches Redis at redis://redis:6379.
+#
+#   checkout ──HTTP──> payment
+#      │                  │
+#      └── spans + logs ──┴──> redis (streams pulse:spans, pulse:logs) ──> processor
 services:
+  redis:
+    image: redis:8.4-alpine
+    # appendonly = write every change to a log file on disk (AOF), so the
+    # streams survive a Redis restart instead of living only in memory.
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis-data:/data          # a named volume: survives `docker compose down`
+    ports:
+      - "6379:6379"   # exposed so the tests/tools on your Mac can reach it
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 2s
+      retries: 5
+
   payment:
     build:
       context: .
@@ -8,8 +28,11 @@ services:
     environment:
       SERVICE_NAME: payment
       ADMIN_TOKEN: ${ADMIN_TOKEN:-change-me}
+      REDIS_URL: redis://redis:6379/0
     ports:
       - "8001:8001"   # exposed only so you can poke the fault knob locally
+    # Deliberately NO depends_on redis: the shop must open even if the
+    # mailbox is broken. Telemetry is optional; selling is not.
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8001/health')"]
       interval: 5s
@@ -24,6 +47,7 @@ services:
       SERVICE_NAME: checkout
       PAYMENT_URL: http://payment:8001
       PAYMENT_TIMEOUT_S: ${PAYMENT_TIMEOUT_S:-2.0}
+      REDIS_URL: redis://redis:6379/0
     ports:
       - "8000:8000"
     depends_on:
@@ -34,3 +58,17 @@ services:
       interval: 5s
       timeout: 2s
       retries: 5
+
+  processor:
+    build:
+      context: .
+      dockerfile: processor/Dockerfile
+    environment:
+      REDIS_URL: redis://redis:6379/0
+      CONSUMER_NAME: processor-1   # same name after a restart = it finds its own pending messages
+    depends_on:
+      redis:
+        condition: service_healthy
+
+volumes:
+  redis-data:

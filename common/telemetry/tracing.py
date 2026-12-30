@@ -8,9 +8,10 @@ OpenTelemetry does exactly the same job (same W3C header), but automatically:
 - HTTPXClientInstrumentor starts a CLIENT span for every outgoing call and
   adds the `traceparent` header for us. No more passing headers by hand.
 
-Finished spans go to an *exporter*. Today ours prints one JSON line per span to
-stdout, in the shape of `common.contracts.Span`. On Day 4 we swap it for an
-exporter that writes to Redis; nothing else has to change.
+Finished spans go to an *exporter*. Day 3's prints one JSON line per span to
+stdout, in the shape of `common.contracts.Span`. Day 4 adds a second one that
+posts the same records into Redis (redis_exporter.py); setup_tracing picks it
+whenever REDIS_URL is set. Nothing else has to change.
 """
 import json
 import sys
@@ -26,6 +27,7 @@ from opentelemetry.trace import SpanKind, StatusCode
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from common.contracts import Span
+from common.streams import redis_url
 
 SCENARIO_KEY = "scenario_id"
 SCENARIO_HEADER = b"x-scenario-id"
@@ -59,7 +61,7 @@ def to_contract(span: ReadableSpan) -> Span:
 
 
 class JsonLinesSpanExporter(SpanExporter):
-    """Prints each finished span as one JSON line. Swapped for Redis on Day 4."""
+    """Prints each finished span as one JSON line. Used when REDIS_URL isn't set."""
 
     def __init__(self, out=sys.stdout):
         self.out = out
@@ -137,10 +139,16 @@ _provider: TracerProvider | None = None
 def setup_tracing(service_name: str, app=None, exporter: SpanExporter | None = None) -> TracerProvider:
     """Install OTel for this process and (optionally) instrument a FastAPI app.
 
-    `exporter` lets tests capture spans in memory instead of printing them.
+    Where spans go, first match wins:
+      1. `exporter`, if given (tests keep spans in memory this way)
+      2. Redis stream pulse:spans, if REDIS_URL is set (Day 4)
+      3. one JSON line per span on stdout (Day 3)
     """
     global _provider
     if _provider is None:
+        if exporter is None and redis_url():
+            from common.telemetry.redis_exporter import RedisSpanExporter  # avoid a circular import
+            exporter = RedisSpanExporter(redis_url())
         _provider = TracerProvider(resource=Resource.create({"service.name": service_name}))
         _provider.add_span_processor(ScenarioSpanProcessor())
         # Batch = spans are queued and written in the background, so a slow

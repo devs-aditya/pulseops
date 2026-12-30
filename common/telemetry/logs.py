@@ -4,6 +4,9 @@ Every log line is one JSON object in the shape of `common.contracts.Log`,
 plus any extra fields you pass. The trace_id and span_id come from whatever
 OTel span is running when the line is written, so a log line and a span can
 always be matched up: "show me every log line for this slow request".
+
+Each line goes to stdout (so `docker compose logs` still works) and, when
+REDIS_URL is set, also into the Redis stream pulse:logs (Day 4).
 """
 import json
 import logging
@@ -13,6 +16,8 @@ from datetime import datetime, timezone
 
 from opentelemetry import baggage
 
+from common.streams import redis_url
+from common.telemetry.redis_log_handler import RedisLogHandler
 from common.telemetry.tracing import SCENARIO_KEY, current_ids
 
 
@@ -42,10 +47,14 @@ class JsonFormatter(logging.Formatter):
 
 
 def configure_logging(service: str) -> logging.Logger:
-    handler = logging.StreamHandler(sys.stdout)
-    handler.setFormatter(JsonFormatter(service))
+    formatter = JsonFormatter(service)
+    handlers: list[logging.Handler] = [logging.StreamHandler(sys.stdout)]
+    if redis_url():
+        handlers.append(RedisLogHandler(redis_url()))
+    for h in handlers:
+        h.setFormatter(formatter)
     root = logging.getLogger()
-    root.handlers = [handler]
+    root.handlers = handlers
     root.setLevel(os.getenv("LOG_LEVEL", "INFO"))
     # Uvicorn's access log is plain text and the server span already records
     # every request (route, status, duration), so we switch it off.
