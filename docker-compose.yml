@@ -1,10 +1,12 @@
-# Day 4: four containers on one private network. Compose gives each service a
+# Day 5: five containers on one private network. Compose gives each service a
 # DNS name equal to its service name, so Checkout reaches Payment at
 # http://payment:8001 and everyone reaches Redis at redis://redis:6379.
 #
 #   checkout ──HTTP──> payment
 #      │                  │
 #      └── spans + logs ──┴──> redis (streams pulse:spans, pulse:logs) ──> processor
+#                                                                         │
+#                                              postgres (tables) <────────┘
 services:
   redis:
     image: redis:8.4-alpine
@@ -20,6 +22,24 @@ services:
       interval: 5s
       timeout: 2s
       retries: 5
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: pulseops
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-pulseops}   # used only when the volume is first created
+      POSTGRES_DB: pulseops
+    volumes:
+      - postgres-data:/var/lib/postgresql/data   # the tables live here, outside the container
+    ports:
+      - "127.0.0.1:5433:5432"   # only this Mac can connect; 5433 in case 5432 is already taken
+    healthcheck:
+      # -h 127.0.0.1: while Postgres sets itself up the first time it only
+      # listens on a local socket, and must not count as ready yet.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "pulseops", "-d", "pulseops"]
+      interval: 5s
+      timeout: 2s
+      retries: 10
 
   payment:
     build:
@@ -66,9 +86,14 @@ services:
     environment:
       REDIS_URL: redis://redis:6379/0
       CONSUMER_NAME: processor-1   # same name after a restart = it finds its own pending messages
+      DATABASE_URL: postgresql://pulseops:${POSTGRES_PASSWORD:-pulseops}@postgres:5432/pulseops
+      RETENTION_HOURS: ${RETENTION_HOURS:-24}
     depends_on:
       redis:
         condition: service_healthy
+      postgres:
+        condition: service_healthy
 
 volumes:
+  postgres-data:
   redis-data:

@@ -6,3 +6,4 @@ opentelemetry-sdk==1.46.1
 opentelemetry-instrumentation-fastapi==0.67b1
 opentelemetry-instrumentation-httpx==0.67b1
 redis==8.2.0
+psycopg[binary]==3.3.11

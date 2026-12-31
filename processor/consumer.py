@@ -12,16 +12,16 @@ Words you need (all Redis Stream commands):
 - XAUTOCLAIM: "hand me messages that have been pending too long on another
   reader" (that reader probably crashed).
 
-The order is: read -> handle -> ACK. If we crash after handling but before the
-ACK, the message stays pending and is handled AGAIN after the restart. That is
-called *at-least-once* delivery: nothing is lost, but a message can be seen
-twice. Day 5 makes the second time harmless (idempotent writes: the span_id is
-the primary key, so a duplicate insert changes nothing).
+The order is: read a batch -> save it (COMMIT) -> ACK it. If we crash after the
+commit but before the ACK, the messages stay pending and are handled AGAIN
+after the restart. That is called *at-least-once* delivery: nothing is lost,
+but a message can be seen twice. The database makes the second time harmless:
+span_id is the primary key, so saving the same span again changes nothing.
 """
 import json
 import os
 from collections import Counter
-from typing import Callable
+from typing import Callable, NamedTuple
 
 import redis
 from pydantic import ValidationError
@@ -32,21 +32,23 @@ from common.streams import DEAD_STREAM, LOGS_STREAM, SPANS_STREAM, STREAM_MAXLEN
 GROUP = "processor"
 CONTRACTS = {SPANS_STREAM: Span, LOGS_STREAM: Log}
 
-Handler = Callable[[str, Span | Log], None]
+
+class Message(NamedTuple):
+    stream: str
+    id: str              # the ID Redis gave it, e.g. "1765470000123-0"
+    rec: Span | Log
 
 
-def print_record(stream: str, rec: Span | Log) -> None:
-    """Day 4's 'work': print one short line. Day 5 replaces this with a database write."""
-    if isinstance(rec, Span):
-        print(f"span  {rec.service:<9} {rec.operation:<22} {rec.duration_ms:>8.1f} ms  "
-              f"{rec.status:<5} trace={rec.trace_id[:8]}", flush=True)
-    else:
-        print(f"log   {rec.service:<9} {rec.severity:<7} {rec.message:<22} "
-              f"trace={(rec.trace_id or '-')[:8]}", flush=True)
+class RejectedBatch(Exception):
+    """The handler can never accept this data, however often we retry."""
+
+
+# Gets a whole batch. Returning normally means "safely stored, you may ACK".
+Handler = Callable[[list[Message]], object]
 
 
 class Consumer:
-    def __init__(self, r: redis.Redis, name: str, handler: Handler = print_record,
+    def __init__(self, r: redis.Redis, name: str, handler: Handler,
                  streams: tuple[str, ...] = (SPANS_STREAM, LOGS_STREAM),
                  claim_idle_ms: int = 30_000, crash_after: int | None = None):
         self.r = r
@@ -81,10 +83,16 @@ class Consumer:
         done = 0
         while True:
             resp = self.r.xreadgroup(GROUP, self.name, {s: "0" for s in self.streams}, count=100)
-            batch = [(s, mid, f) for s, msgs in resp for mid, f in msgs if f]
+            batch = [(s, mid, f) for s, msgs in resp for mid, f in msgs]
             if not batch:
                 return done
-            done += self._handle_all(batch)
+            # No fields = Redis trimmed the message away while it was pending.
+            # There is nothing left to save, so just take it off the list.
+            for stream, mid, f in batch:
+                if not f:
+                    self.r.xack(stream, GROUP, mid)
+                    self.stats["trimmed"] += 1
+            done += self._handle_all([m for m in batch if m[2]])
 
     def reclaim_stale(self) -> int:
         """Take over messages that sat pending on *another* reader too long."""
@@ -108,30 +116,53 @@ class Consumer:
         return self._handle_all([(s, mid, f) for s, msgs in (resp or []) for mid, f in msgs])
 
     # --- handling one batch ---------------------------------------------------
-    def _handle_all(self, batch) -> int:
-        for i, (stream, msg_id, fields) in enumerate(batch):
-            if self.crash_after is not None and self.stats["handled"] >= self.crash_after:
-                print(f"CRASH (on purpose) after {self.crash_after} messages, "
-                      f"{len(batch) - i} message(s) read but never ACKed", flush=True)
-                os._exit(1)      # die instantly: no cleanup, no ACK
-            self._handle_one(stream, msg_id, fields)
-        return len(batch)
+    def _handle_all(self, raw) -> int:
+        batch = [m for m in (self._parse(*item) for item in raw) if m]
+        if batch:
+            self._store_and_ack(batch)
+        return len(raw)
 
-    def _handle_one(self, stream: str, msg_id: str, fields: dict) -> None:
+    def _store_and_ack(self, batch: list[Message]) -> None:
+        # If the handler raises (database down), we never reach the ACK below:
+        # the messages stay pending and are retried later.
         try:
-            rec = CONTRACTS[stream].model_validate(json.loads(fields["data"]))
-        except (KeyError, ValueError, ValidationError) as exc:
-            # A "poison" message: it will never parse, however often we retry.
-            # Park it in the dead-letter stream for a human, then ACK it so it
-            # doesn't block the line forever.
-            self.r.xadd(DEAD_STREAM, {"stream": stream, "id": msg_id,
-                                      "error": str(exc)[:500], "fields": json.dumps(fields)},
-                        maxlen=STREAM_MAXLEN, approximate=True)
-            self.r.xack(stream, GROUP, msg_id)
-            self.stats["dead"] += 1
+            self.handler(batch)
+        except RejectedBatch as exc:
+            # One bad record spoils a whole transaction. Go one by one, so the
+            # good ones are saved and only the bad one is parked.
+            if len(batch) == 1:
+                m = batch[0]
+                self._park(m.stream, m.id, {"data": m.rec.model_dump_json()}, exc)
+            else:
+                for m in batch:
+                    self._store_and_ack([m])
             return
-        # If the handler raises (Day 5: database down), we do NOT ack: the
-        # message stays pending and is retried later.
-        self.handler(stream, rec)
+
+        self.stats["handled"] += len(batch)
+        if self.crash_after is not None and self.stats["handled"] >= self.crash_after:
+            print(f"CRASH (on purpose): {self.stats['handled']} message(s) saved, "
+                  f"the last {len(batch)} not ACKed", flush=True)
+            os._exit(1)      # die instantly, at the worst moment: saved but not ticked off
+        for stream in self.streams:
+            ids = [m.id for m in batch if m.stream == stream]
+            if ids:
+                self.r.xack(stream, GROUP, *ids)
+
+    def _parse(self, stream: str, msg_id: str, fields: dict) -> Message | None:
+        try:
+            return Message(stream, msg_id, CONTRACTS[stream].model_validate(json.loads(fields["data"])))
+        except (KeyError, ValueError, ValidationError) as exc:
+            self._park(stream, msg_id, fields, exc)
+            return None
+
+    def _park(self, stream: str, msg_id: str, fields: dict, exc: Exception) -> None:
+        """A "poison" message: it will never work, however often we retry.
+
+        Put it in the dead-letter stream for a human, then ACK it so it
+        doesn't block the line forever.
+        """
+        self.r.xadd(DEAD_STREAM, {"stream": stream, "id": msg_id,
+                                  "error": str(exc)[:500], "fields": json.dumps(fields)},
+                    maxlen=STREAM_MAXLEN, approximate=True)
         self.r.xack(stream, GROUP, msg_id)
-        self.stats["handled"] += 1
+        self.stats["dead"] += 1
